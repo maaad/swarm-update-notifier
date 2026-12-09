@@ -16,13 +16,17 @@ services:
 
       UPDATE_TIMEOUT: "900"
       POLL_INTERVAL: "2"
+      MAX_WORKERS: "4"
+      RECONCILE_INTERVAL: "60"
       LOG_LEVEL: "INFO"
 
     secrets:
       - telegram_bot_token
 
+    read_only: true
+
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - notifier_state:/data
 
     deploy:
