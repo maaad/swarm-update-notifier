@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 import html
+import math
+import queue
+import threading
 import http.client
 import json
 import logging
@@ -7,8 +10,10 @@ import os
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SOCKET_PATH = os.getenv("DOCKER_SOCKET", "/var/run/docker.sock")
@@ -21,6 +26,9 @@ NOTIFY_IMAGE_ONLY = os.getenv("NOTIFY_IMAGE_ONLY", "true").lower() in {"1", "tru
 UPDATE_TIMEOUT = int(os.getenv("UPDATE_TIMEOUT", "900"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2"))
 TELEGRAM_DRY_RUN = os.getenv("TELEGRAM_DRY_RUN", "false").lower() in {"1", "true", "yes", "on"}
+MAX_WORKERS = int(os.getenv("MAX_WORKERS", "4"))
+RECONCILE_INTERVAL = float(os.getenv("RECONCILE_INTERVAL", "60"))
+STATE_LOCK = threading.RLock()
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
 logging.basicConfig(
@@ -28,6 +36,19 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(message)s",
 )
 log = logging.getLogger("swarm-update-notifier")
+
+
+def validate_config():
+    for name, value in (("UPDATE_TIMEOUT", UPDATE_TIMEOUT), ("POLL_INTERVAL", POLL_INTERVAL),
+                        ("MAX_WORKERS", MAX_WORKERS), ("RECONCILE_INTERVAL", RECONCILE_INTERVAL)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be a finite positive number")
+
+
+class DockerAPIError(RuntimeError):
+    def __init__(self, path, status):
+        self.status = status
+        super().__init__(f"Docker API {path}: HTTP {status}")
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -51,7 +72,7 @@ def docker_get(path: str, params=None, timeout=10):
         resp = conn.getresponse()
         data = resp.read()
         if resp.status >= 400:
-            raise RuntimeError(f"Docker API {path}: HTTP {resp.status}: {data.decode(errors='replace')}")
+            raise DockerAPIError(path, resp.status)
         if not data:
             return None
         return json.loads(data)
@@ -66,18 +87,28 @@ def docker_events(since=None):
         params["since"] = str(since)
     path = "/events?" + urllib.parse.urlencode(params)
     conn = UnixHTTPConnection(SOCKET_PATH, timeout=None)
-    conn.request("GET", path)
-    resp = conn.getresponse()
-    if resp.status >= 400:
-        body = resp.read().decode(errors="replace")
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            raise DockerAPIError("/events", resp.status)
+        return conn, resp
+    except BaseException:
         conn.close()
-        raise RuntimeError(f"Docker events API: HTTP {resp.status}: {body}")
-    return conn, resp
+        raise
 
 
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
+        services = state["services"]
+        if not isinstance(services, dict) or any(
+            not isinstance(entry, dict) or not isinstance(entry.get("version", 0), int)
+            or not isinstance(entry.get("image", ""), str)
+            for entry in services.values()
+        ):
+            raise ValueError("Invalid services state")
+        return state
     except FileNotFoundError:
         return {"services": {}}
     except Exception as exc:
@@ -86,10 +117,29 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
-    os.replace(tmp, STATE_FILE)
+    with STATE_LOCK:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        with tmp.open("w") as handle:
+            os.chmod(tmp, 0o600)
+            json.dump(state, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, STATE_FILE)
+
+
+def remember_service(state, service_id, entry):
+    with STATE_LOCK:
+        state["services"][service_id] = entry
+        save_state(state)
+
+
+def service_checkpoint(service):
+    return {
+        "name": service.get("Spec", {}).get("Name", ""),
+        "image": service_image(service),
+        "version": int(service.get("Version", {}).get("Index", 0)),
+    }
 
 
 def service_image(service):
@@ -102,16 +152,7 @@ def service_image(service):
 
 
 def service_labels(service):
-    labels = {}
-    labels.update(service.get("Spec", {}).get("Labels", {}) or {})
-    labels.update(
-        service.get("Spec", {})
-        .get("TaskTemplate", {})
-        .get("ContainerSpec", {})
-        .get("Labels", {})
-        or {}
-    )
-    return labels
+    return service.get("Spec", {}).get("Labels", {}) or {}
 
 
 def label_matches(service):
@@ -164,8 +205,8 @@ def task_summary(service_id):
     ]
     last_error = ""
     if failed:
-        failed.sort(key=lambda t: t.get("Status", {}).get("Timestamp", ""), reverse=True)
-        last_error = failed[0].get("Status", {}).get("Err", "") or failed[0].get("Status", {}).get("Message", "")
+        latest = max(failed, key=lambda t: t.get("Status", {}).get("Timestamp", ""))
+        last_error = latest.get("Status", {}).get("Err", "") or latest.get("Status", {}).get("Message", "")
     return {
         "running": len(running),
         "desired": len(active),
@@ -221,19 +262,27 @@ def send_telegram(text):
         data=data,
         method="POST",
     )
-    last_exc = None
+    # Redirects must never forward a bot token or chat content to another endpoint.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect())
+    last_error = "unknown error"
     for attempt in range(1, 6):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with opener.open(req, timeout=15) as resp:
                 body = json.loads(resp.read())
                 if not body.get("ok"):
-                    raise RuntimeError(f"Telegram API returned: {body}")
+                    raise RuntimeError("Telegram API rejected the message")
             return
         except Exception as exc:
-            last_exc = exc
-            log.warning("Telegram send failed (%d/5): %s", attempt, exc)
-            time.sleep(min(2 ** attempt, 20))
-    raise RuntimeError(f"Telegram send failed after retries: {last_exc}")
+            # HTTP errors can contain the request URL, which embeds the secret token.
+            last_error = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+            log.warning("Telegram send failed (%d/5): %s", attempt, last_error)
+            if attempt < 5:
+                time.sleep(min(2 ** attempt, 20))
+    raise RuntimeError(f"Telegram send failed after retries: {last_error}") from None
 
 
 TERMINAL_STATES = {"completed", "paused", "rollback_completed", "rollback_paused"}
@@ -242,11 +291,12 @@ TERMINAL_STATES = {"completed", "paused", "rollback_completed", "rollback_paused
 def wait_for_update(service_id):
     deadline = time.monotonic() + UPDATE_TIMEOUT
     last_state = ""
-    service = inspect_service(service_id)
     while time.monotonic() < deadline:
         try:
             service = inspect_service(service_id)
-        except Exception as exc:
+        except DockerAPIError as exc:
+            if exc.status != 404:
+                raise
             return "removed", str(exc), None, {"running": 0, "desired": 0, "nodes": [], "last_error": ""}
         update = service.get("UpdateStatus") or {}
         state = update.get("State", "")
@@ -262,12 +312,19 @@ def wait_for_update(service_id):
     return "timeout", update.get("Message", ""), service, task_summary(service_id)
 
 
+def message_field(value, limit=256):
+    # Bound decoded UTF-16 length before escaping; never cut an HTML entity/tag.
+    raw = value.encode("utf-16-le")
+    if len(raw) > limit * 2:
+        value = raw[: (limit - 3) * 2].decode("utf-16-le", errors="ignore") + "..."
+    return html.escape(value)
+
+
 def format_message(status, message, before_image, attempted_image, final_service, summary, recovered=False):
     stack, short_name, full_name = service_identity(final_service)
     final_image = service_image(final_service)
     old_base, old_digest = image_display(before_image)
     new_base, new_digest = image_display(attempted_image)
-    final_base, final_digest = image_display(final_image)
 
     if status == "completed":
         icon, title = "✅", "Swarm service updated"
@@ -283,112 +340,76 @@ def format_message(status, message, before_image, attempted_image, final_service
         lines.append("<i>Detected after notifier restart</i>")
     lines.append("")
     if stack:
-        lines.append(f"Stack: <code>{html.escape(stack)}</code>")
-    lines.append(f"Service: <code>{html.escape(short_name)}</code>")
+        lines.append(f"Stack: <code>{message_field(stack)}</code>")
+    lines.append(f"Service: <code>{message_field(short_name)}</code>")
     if full_name != short_name:
-        lines.append(f"Swarm name: <code>{html.escape(full_name)}</code>")
+        lines.append(f"Swarm name: <code>{message_field(full_name)}</code>")
     lines.append("")
 
     if before_image != attempted_image:
         if old_base == new_base and old_digest and new_digest:
-            lines.append(f"Image: <code>{html.escape(new_base)}</code>")
-            lines.append(f"Digest: <code>{old_digest}</code> → <code>{new_digest}</code>")
+            lines.append(f"Image: <code>{message_field(new_base)}</code>")
+            lines.append(f"Digest: <code>{message_field(old_digest)}</code> → <code>{message_field(new_digest)}</code>")
         else:
-            lines.append(f"From: <code>{html.escape(before_image)}</code>")
-            lines.append(f"To: <code>{html.escape(attempted_image)}</code>")
+            lines.append(f"From: <code>{message_field(before_image)}</code>")
+            lines.append(f"To: <code>{message_field(attempted_image)}</code>")
     else:
-        lines.append(f"Image: <code>{html.escape(attempted_image)}</code>")
+        lines.append(f"Image: <code>{message_field(attempted_image)}</code>")
 
     if final_image != attempted_image:
-        lines.append(f"Final: <code>{html.escape(final_base)}@{final_digest if final_digest else ''}</code>")
+        lines.append(f"Final: <code>{message_field(final_image)}</code>")
 
-    lines.append(f"Status: <code>{html.escape(status)}</code>")
+    lines.append(f"Status: <code>{message_field(status)}</code>")
     lines.append(f"Replicas: <code>{summary['running']}/{summary['desired']}</code>")
     if summary["nodes"]:
-        lines.append(f"Node: <code>{html.escape(', '.join(summary['nodes']))}</code>")
+        lines.append(f"Node: <code>{message_field(', '.join(summary['nodes']))}</code>")
 
     detail = summary.get("last_error") or message
     if detail and status != "completed":
-        if len(detail) > 700:
-            detail = detail[:697] + "..."
-        lines.extend(["", f"Error: <code>{html.escape(detail)}</code>"])
+        lines.extend(["", f"Error: <code>{message_field(detail, 700)}</code>"])
     return "\n".join(lines)
 
 
 def process_service_update(service_id, state, recovered=False):
-    try:
-        service = inspect_service(service_id)
-    except Exception as exc:
-        log.warning("Cannot inspect service %s: %s", service_id, exc)
-        return
+    with STATE_LOCK:
+        previous = state["services"].get(service_id)
+    if previous and previous.get("pending"):
+        pending = previous["pending"]
+        send_telegram(pending["text"])
+        remember_service(state, service_id, pending["checkpoint"])
+        previous = pending["checkpoint"]
 
-    current_version = int(service.get("Version", {}).get("Index", 0))
+    service = inspect_service(service_id)
+    checkpoint = service_checkpoint(service)
+    if previous and previous.get("version", 0) >= checkpoint["version"]:
+        return
     attempted_image = service_image(service)
-    previous = state["services"].get(service_id)
-
-    if previous and int(previous.get("version", 0)) >= current_version:
-        return
-
     if not previous:
-        state["services"][service_id] = {
-            "name": service.get("Spec", {}).get("Name", ""),
-            "image": attempted_image,
-            "version": current_version,
-        }
-        save_state(state)
+        remember_service(state, service_id, checkpoint)
         return
 
     before_image = previous.get("image", "")
     image_changed = bool(before_image and attempted_image and before_image != attempted_image)
-
-    if not label_matches(service):
-        state["services"][service_id] = {
-            "name": service.get("Spec", {}).get("Name", ""),
-            "image": attempted_image,
-            "version": current_version,
-        }
-        save_state(state)
-        return
-
-    if NOTIFY_IMAGE_ONLY and not image_changed:
-        log.info("Ignoring non-image update for %s", service.get("Spec", {}).get("Name"))
-        state["services"][service_id] = {
-            "name": service.get("Spec", {}).get("Name", ""),
-            "image": attempted_image,
-            "version": current_version,
-        }
-        save_state(state)
+    if not label_matches(service) or (NOTIFY_IMAGE_ONLY and not image_changed):
+        remember_service(state, service_id, checkpoint)
         return
 
     status, message, final_service, summary = wait_for_update(service_id)
     if final_service is None:
         return
-
     text = format_message(
-        status,
-        message,
-        before_image,
-        attempted_image,
-        final_service,
-        summary,
-        recovered=recovered,
+        status, message, before_image, attempted_image, final_service, summary, recovered=recovered,
     )
-    try:
-        send_telegram(text)
-    except Exception as exc:
-        log.error("Notification failed: %s", exc)
-
-    final_version = int(final_service.get("Version", {}).get("Index", current_version))
-    final_image = service_image(final_service)
-    state["services"][service_id] = {
-        "name": final_service.get("Spec", {}).get("Name", ""),
-        "image": final_image,
-        "version": final_version,
-    }
-    save_state(state)
+    checkpoint = service_checkpoint(final_service)
+    # Persist an outbox before sending, so delivery failures survive restarts.
+    remember_service(state, service_id, {
+        **previous, "pending": {"text": text, "checkpoint": checkpoint},
+    })
+    send_telegram(text)
+    remember_service(state, service_id, checkpoint)
 
 
-def initialize_or_reconcile(state):
+def initialize_state(state):
     services = list_services()
     first_run = not bool(state.get("services"))
     current_ids = set()
@@ -398,31 +419,109 @@ def initialize_or_reconcile(state):
         if not service_id:
             continue
         current_ids.add(service_id)
-        current_version = int(service.get("Version", {}).get("Index", 0))
-        current_image = service_image(service)
-        previous = state["services"].get(service_id)
-
-        if first_run or not previous:
-            state["services"][service_id] = {
-                "name": service.get("Spec", {}).get("Name", ""),
-                "image": current_image,
-                "version": current_version,
-            }
-            continue
-
-        if current_version > int(previous.get("version", 0)):
-            process_service_update(service_id, state, recovered=True)
+        if service_id not in state["services"]:
+            state["services"][service_id] = service_checkpoint(service)
 
     # Remove services that no longer exist so the state file does not grow forever.
     for stale in set(state["services"]) - current_ids:
-        state["services"].pop(stale, None)
+        if not state["services"][stale].get("pending"):
+            state["services"].pop(stale, None)
 
     save_state(state)
     if first_run:
         log.info("Initial baseline stored for %d services; no notifications sent", len(current_ids))
 
 
+def collect_events(events, stop):
+    since = int(time.time())
+    while not stop.is_set():
+        conn = None
+        try:
+            conn, resp = docker_events(since=since)
+            while not stop.is_set():
+                line = resp.readline()
+                if not line:
+                    raise RuntimeError("Docker event stream closed")
+                event = json.loads(line)
+                since = max(since, int(event.get("time", time.time())))
+                service_id = event.get("Actor", {}).get("ID") or event.get("id")
+                if service_id:
+                    while not stop.is_set():
+                        try:
+                            events.put(service_id, timeout=1)
+                            break
+                        except queue.Full:
+                            pass
+        except Exception as exc:
+            log.error("Event listener error: %s; reconnecting", exc)
+            stop.wait(3)
+        finally:
+            if conn:
+                conn.close()
+
+
+def run_updates(state, events, stop):
+    # Only this dispatcher schedules work. Each service has at most one worker.
+    pending = {}
+    dirty = set(state["services"])
+    recovered = set(dirty)
+    next_reconcile = time.monotonic() + RECONCILE_INTERVAL
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        while not stop.is_set():
+            for service_id, future in list(pending.items()):
+                if future.done():
+                    del pending[service_id]
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        log.error("Service %s processing failed: %s", service_id, exc)
+            if time.monotonic() >= next_reconcile:
+                try:
+                    services = list_services()
+                    current_ids = {service["ID"] for service in services if service.get("ID")}
+                    with STATE_LOCK:
+                        pruned = False
+                        for stale in set(state["services"]) - current_ids - set(pending):
+                            if not state["services"][stale].get("pending"):
+                                state["services"].pop(stale, None)
+                                pruned = True
+                        dirty.update(sid for sid, entry in state["services"].items() if entry.get("pending"))
+                        for service in services:
+                            sid = service.get("ID")
+                            if not sid:
+                                continue
+                            previous = state["services"].get(sid)
+                            if not previous or service_checkpoint(service)["version"] > previous.get("version", 0):
+                                dirty.add(sid)
+                        if pruned:
+                            save_state(state)
+                except Exception as exc:
+                    log.error("Reconciliation failed: %s", exc)
+                next_reconcile = time.monotonic() + RECONCILE_INTERVAL
+            # Bound submitted futures too; repeated events coalesce in dirty.
+            for service_id in list(dirty):
+                if len(pending) >= MAX_WORKERS:
+                    break
+                if service_id in pending:
+                    continue
+                dirty.remove(service_id)
+                pending[service_id] = pool.submit(
+                    process_service_update, service_id, state, service_id in recovered,
+                )
+                recovered.discard(service_id)
+            try:
+                dirty.add(events.get(timeout=0.2))
+                for _ in range(1024):
+                    try:
+                        dirty.add(events.get_nowait())
+                    except queue.Empty:
+                        break
+            except queue.Empty:
+                pass
+
+
 def main():
+    validate_config()
     if not Path(SOCKET_PATH).exists():
         raise RuntimeError(f"Docker socket not found: {SOCKET_PATH}")
     if not TELEGRAM_DRY_RUN:
@@ -431,34 +530,15 @@ def main():
         telegram_token()
 
     state = load_state()
-    state.setdefault("services", {})
-    initialize_or_reconcile(state)
-
-    since = int(time.time())
-    log.info("Listening for Swarm service update events")
-    while True:
-        conn = None
-        try:
-            conn, resp = docker_events(since=since)
-            while True:
-                line = resp.readline()
-                if not line:
-                    raise RuntimeError("Docker event stream closed")
-                event = json.loads(line)
-                event_time = int(event.get("time", time.time()))
-                since = max(since, event_time)
-                service_id = event.get("Actor", {}).get("ID") or event.get("id")
-                if not service_id:
-                    continue
-                process_service_update(service_id, state)
-        except KeyboardInterrupt:
-            return
-        except Exception as exc:
-            log.error("Event listener error: %s; reconnecting", exc)
-            time.sleep(3)
-        finally:
-            if conn:
-                conn.close()
+    initialize_state(state)
+    events = queue.Queue(maxsize=1024)
+    stop = threading.Event()
+    threading.Thread(target=collect_events, args=(events, stop), daemon=True).start()
+    log.info("Listening for Swarm service update events (%d workers)", MAX_WORKERS)
+    try:
+        run_updates(state, events, stop)
+    except KeyboardInterrupt:
+        stop.set()
 
 
 if __name__ == "__main__":
